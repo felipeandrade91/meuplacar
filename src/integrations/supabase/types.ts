@@ -23,6 +23,7 @@ export type Database = {
           user_id: string
           video_path: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -56,6 +57,7 @@ export type Database = {
           type: string
           user_id: string | null
         }
+        ComputedFields: never
         Insert: {
           assists?: number
           created_at?: string
@@ -95,6 +97,7 @@ export type Database = {
           user_id: string
           value: number
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -121,6 +124,7 @@ export type Database = {
           user_id: string
           weight_kg: number | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           height_cm?: number | null
