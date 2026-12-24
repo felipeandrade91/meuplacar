@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { MatchDatePicker } from "@/components/match-date-picker";
 import { chronologicalMatches, lastFiveTotals, latestFiveMatches, withRollingParticipation } from "@/lib/recent-matches";
 import { localMonthKey, rankCompletedMonths } from "@/lib/monthly-ranking";
+import { filterByPeriod, summaryTotals, validPeriod, type PeriodKey } from "@/lib/performance-period";
 
 type MatchType = "quinta" | "pelada";
 
@@ -63,7 +64,6 @@ function matchResult(m: Match): MatchResult | null {
   return "D";
 }
 
-type PeriodKey = "all" | "30" | "90" | "year" | "month" | `m:${string}`;
 const PERIOD_OPTIONS: { key: PeriodKey; label: string }[] = [
   { key: "all", label: "Todos" },
   { key: "month", label: "Este mês" },
@@ -72,21 +72,6 @@ const PERIOD_OPTIONS: { key: PeriodKey; label: string }[] = [
   { key: "year", label: "Este ano" },
 ];
 
-function filterByPeriod(list: Match[], period: PeriodKey) {
-  if (period === "all") return list;
-  if (typeof period === "string" && period.startsWith("m:")) {
-    const key = period.slice(2); // "YYYY-MM"
-    return list.filter((m) => m.date.startsWith(key));
-  }
-  const now = new Date();
-  let from: Date;
-  if (period === "month") from = new Date(now.getFullYear(), now.getMonth(), 1);
-  else if (period === "year") from = new Date(now.getFullYear(), 0, 1);
-  else from = new Date(now.getTime() - Number(period) * 24 * 60 * 60 * 1000);
-  const fromStr = from.toISOString().slice(0, 10);
-  return list.filter((m) => m.date >= fromStr);
-}
-
 interface Summary {
   label: string;
   games: number;
@@ -94,6 +79,8 @@ interface Summary {
   assists: number;
   ga: number;
   minutes: number;
+  calories: number;
+  km: number;
   gPerGame: number;
   aPerGame: number;
   best: Match;
@@ -104,11 +91,8 @@ interface Summary {
   l: number;
 }
 
-function buildSummary(ms: Match[], label: string, withBestMonth: boolean): Summary | null {
+function buildSummary(ms: Match[], label: string, withBestMonth: boolean, caloriesPerGame: number, kmPerGame: number): Summary | null {
   if (!ms.length) return null;
-  const goals = ms.reduce((s, m) => s + m.goals, 0);
-  const assists = ms.reduce((s, m) => s + m.assists, 0);
-  const minutes = ms.reduce((s, m) => s + (m.duration_minutes || 60), 0);
   const best = ms.reduce((b, m) => (m.goals + m.assists > b.goals + b.assists ? m : b));
   let bestMonthLabel: string | null = null;
   if (withBestMonth) {
@@ -128,13 +112,15 @@ function buildSummary(ms: Match[], label: string, withBestMonth: boolean): Summa
     if (r === "W") w++; else if (r === "D") d++; else if (r === "L") l++;
   }
   return {
-    label, games: ms.length, goals, assists, ga: goals + assists, minutes,
-    gPerGame: goals / ms.length, aPerGame: assists / ms.length,
+    label,
+    ...summaryTotals(ms, caloriesPerGame, kmPerGame),
     best, bestMonthLabel, resultsTotal: withResult.length, w, d, l,
   };
 }
 
 export const Route = createFileRoute("/")({
+  validateSearch: (search: Record<string, unknown>): { period?: string } =>
+    typeof search["period"] === "string" ? { period: search["period"] } : {},
   head: () => ({ meta: [
     { title: "Meu Placar — Sua temporada de futebol" },
     { name: "description", content: "Seus jogos, gols, assistências e melhores momentos do futebol em um só lugar." },
@@ -152,7 +138,13 @@ function Index() {
   const [samples, setSamples] = useState<Sample[]>([]);
   const [loading, setLoading] = useState(true);
   const [userEmail, setUserEmail] = useState<string | null>(null);
-  const [period, setPeriod] = useState<PeriodKey>("all");
+  const search = Route.useSearch();
+  const period = validPeriod(search.period);
+  const filterNavigate = Route.useNavigate();
+  const setPeriod = (next: PeriodKey) => {
+    setTeamPeriod("all");
+    void filterNavigate({ search: next === "all" ? {} : { period: next }, replace: true });
+  };
   const [confirmDelete, setConfirmDelete] = useState<Match | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
   const [samplesOpen, setSamplesOpen] = useState<null | "calories" | "distance">(null);
@@ -293,41 +285,42 @@ function Index() {
     });
   }, [sorted, historyQuery, historyFilter]);
 
-  // Year summary (Spotify Wrapped style — always uses current calendar year)
-  const yearSummary = useMemo(() => {
-    const year = new Date().getFullYear();
-    return buildSummary(
-      matches.filter((m) => m.date.startsWith(String(year))),
-      String(year),
-      true,
-    );
-  }, [matches]);
+  const availableYears = useMemo(() => [...new Set([
+    String(new Date().getFullYear()), String(new Date().getFullYear() + 1),
+    ...matches.map(m => m.date.slice(0, 4)),
+  ])].sort((a, b) => b.localeCompare(a)), [matches]);
+  const selectedYear = period.startsWith("y:") ? period.slice(2)
+    : period.startsWith("m:") ? period.slice(2, 6) : String(new Date().getFullYear());
+  const yearSummary = useMemo(() => buildSummary(
+    filterByPeriod(matches, `y:${selectedYear}`), selectedYear, true,
+    physical.cal.mean, physical.km.mean,
+  ), [matches, selectedYear, physical]);
 
   // Months already finished (available for "Resumo do mês")
   const closedMonths = useMemo(() => {
     const now = new Date();
     const curKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
     const set = new Set<string>();
-    for (const m of matches) {
+    for (const m of filteredMatches) {
       const k = m.date.slice(0, 7);
       if (k < curKey) set.add(k);
     }
     return [...set].sort((a, b) => b.localeCompare(a));
-  }, [matches]);
+  }, [filteredMatches]);
 
   const monthSummary = useMemo(() => {
     if (!monthSummaryKey) return null;
     const [y, mo] = monthSummaryKey.split("-");
     return buildSummary(
-      matches.filter((m) => m.date.startsWith(monthSummaryKey)),
+      filteredMatches.filter((m) => m.date.startsWith(monthSummaryKey)),
       `${MONTH_FULL[Number(mo) - 1]}/${y}`,
-      false,
+      false, physical.cal.mean, physical.km.mean,
     );
-  }, [matches, monthSummaryKey]);
+  }, [filteredMatches, monthSummaryKey, physical]);
 
   // ---- Sequences (based on all-time, chronological asc) ----
   const sequences = useMemo(() => {
-    const asc = chronologicalMatches(matches);
+    const asc = chronologicalMatches(filteredMatches);
     const compute = (pred: (m: Match) => boolean) => {
       let best = 0, cur = 0, currentNow = 0;
       for (const m of asc) {
@@ -345,7 +338,7 @@ function Index() {
       assist: compute((m) => m.assists > 0),
       participation: compute((m) => m.goals + m.assists > 0),
     };
-  }, [matches]);
+  }, [filteredMatches]);
 
   // ---- Last five games in the selected period vs that period's average ----
   const recent = useMemo(() => {
@@ -373,14 +366,22 @@ function Index() {
     };
   }, [filteredMatches]);
 
+  const comparisonMonth = useMemo(() => {
+    if (period === "all" || period === "year" || period === "month" || period === "30" || period === "90") return localMonthKey(new Date());
+    if (period.startsWith("m:")) return period.slice(2);
+    if (selectedYear === String(new Date().getFullYear())) return localMonthKey(new Date());
+    return chronologicalMatches(filteredMatches).at(-1)?.date.slice(0, 7) ?? `${selectedYear}-12`;
+  }, [period, selectedYear, filteredMatches]);
+  const comparisonPreviousMonth = localMonthKey(new Date(Number(comparisonMonth.slice(0, 4)), Number(comparisonMonth.slice(5, 7)) - 2, 1));
+  const comparisonPreviousAvailable = !period.startsWith("m:") && (!period.startsWith("y:") || comparisonPreviousMonth.slice(0, 4) === selectedYear);
+  const comparisonLabel = `${MONTH_FULL[Number(comparisonMonth.slice(5, 7)) - 1]}/${comparisonMonth.slice(0, 4)} vs ${MONTH_FULL[Number(comparisonPreviousMonth.slice(5, 7)) - 1]}/${comparisonPreviousMonth.slice(0, 4)}`;
+
   // ---- Month vs previous month ----
   const monthCompare = useMemo(() => {
-    const now = new Date();
-    const cur = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
-    const prevD = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    const prev = `${prevD.getFullYear()}-${String(prevD.getMonth() + 1).padStart(2, "0")}`;
+    const cur = comparisonMonth;
+    const prev = comparisonPreviousMonth;
     const agg = (k: string) => {
-      const ms = matches.filter((m) => m.date.startsWith(k));
+      const ms = filteredMatches.filter((m) => m.date.startsWith(k));
       return {
         goals: ms.reduce((s, m) => s + m.goals, 0),
         assists: ms.reduce((s, m) => s + m.assists, 0),
@@ -389,18 +390,18 @@ function Index() {
       };
     };
     return { current: agg(cur), previous: agg(prev) };
-  }, [matches]);
+  }, [filteredMatches, comparisonMonth, comparisonPreviousMonth]);
 
   const chartData = useMemo(
     () =>
-      chronologicalMatches(matches)
+      chronologicalMatches(filteredMatches)
         .map((m) => ({ date: m.date, goals: m.goals, assists: m.assists })),
-    [matches],
+    [filteredMatches],
   );
 
   const monthly = useMemo(() => {
     const map = new Map<string, { key: string; label: string; goals: number; assists: number; games: number }>();
-    for (const m of matches) {
+    for (const m of filteredMatches) {
       const [y, mo] = m.date.split("-");
       const key = `${y}-${mo}`;
       const label = `${MONTH_NAMES[Number(mo) - 1]}/${y.slice(2)}`;
@@ -411,7 +412,7 @@ function Index() {
       map.set(key, cur);
     }
     return [...map.values()].sort((a, b) => a.key.localeCompare(b.key));
-  }, [matches]);
+  }, [filteredMatches]);
 
   const currentMonthKey = localMonthKey(new Date());
   const { best: bestMonth, worst: worstMonth } = useMemo(
@@ -420,31 +421,31 @@ function Index() {
   );
 
   const bestMatches = useMemo(() => {
-    if (!matches.length) return null;
-    const byGoals = matches.reduce((b, m) => (m.goals > b.goals ? m : b));
-    const byAssists = matches.reduce((b, m) => (m.assists > b.assists ? m : b));
-    const byGA = matches.reduce((b, m) => (m.goals + m.assists > b.goals + b.assists ? m : b));
+    if (!filteredMatches.length) return null;
+    const byGoals = filteredMatches.reduce((b, m) => (m.goals > b.goals ? m : b));
+    const byAssists = filteredMatches.reduce((b, m) => (m.assists > b.assists ? m : b));
+    const byGA = filteredMatches.reduce((b, m) => (m.goals + m.assists > b.goals + b.assists ? m : b));
     return { byGoals, byAssists, byGA };
-  }, [matches]);
+  }, [filteredMatches]);
 
   // ---- Distribution ----
   const distribution = useMemo(() => {
-    const total = matches.length;
+    const total = filteredMatches.length;
     if (!total) return null;
     let onlyGoal = 0, goalAndAssist = 0, onlyAssist = 0, blank = 0;
-    for (const m of matches) {
+    for (const m of filteredMatches) {
       if (m.goals > 0 && m.assists > 0) goalAndAssist += 1;
       else if (m.goals > 0) onlyGoal += 1;
       else if (m.assists > 0) onlyAssist += 1;
       else blank += 1;
     }
     return { total, onlyGoal, goalAndAssist, onlyAssist, blank };
-  }, [matches]);
+  }, [filteredMatches]);
 
   // ===== Victory metrics (a partir de 2026-06-01) =====
   const resultsMatches = useMemo(
-    () => matches.filter((m) => m.date >= VICTORY_START && matchResult(m) != null),
-    [matches],
+    () => filteredMatches.filter((m) => m.date >= VICTORY_START && matchResult(m) != null),
+    [filteredMatches],
   );
 
   const filteredResultsMatches = useMemo(
@@ -519,10 +520,8 @@ function Index() {
   );
 
   const resultsMonthCompare = useMemo(() => {
-    const now = new Date();
-    const cur = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
-    const prevD = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    const prev = `${prevD.getFullYear()}-${String(prevD.getMonth() + 1).padStart(2, "0")}`;
+    const cur = comparisonMonth;
+    const prev = comparisonPreviousMonth;
     const agg = (k: string) => {
       const ms = resultsMatches.filter((m) => m.date.startsWith(k));
       let w = 0, d = 0, l = 0;
@@ -533,15 +532,15 @@ function Index() {
       return { w, d, l };
     };
     return { current: agg(cur), previous: agg(prev) };
-  }, [resultsMatches]);
+  }, [resultsMatches, comparisonMonth, comparisonPreviousMonth]);
 
   // ===== Team goal stats (since jun/2026) =====
   const teamScored = useMemo(
     () =>
-      filterByPeriod(matches, teamPeriod).filter(
+      filterByPeriod(filteredMatches, teamPeriod).filter(
         (m) => m.date >= VICTORY_START && m.my_team_score != null && m.opponent_score != null,
       ),
-    [matches, teamPeriod],
+    [filteredMatches, teamPeriod],
   );
 
   const teamStats = useMemo(() => {
@@ -874,6 +873,7 @@ function Index() {
                 <button
                   key={p.key}
                   onClick={() => setPeriod(p.key)}
+                  aria-pressed={period === p.key}
                   className={`rounded-full border px-3 py-1 text-xs transition-colors ${
                     period === p.key
                       ? "border-primary bg-primary/15 text-primary"
@@ -882,7 +882,15 @@ function Index() {
                 >
                   {p.label}
                 </button>
-              ))}
+              )).flatMap((button, i) => i === 0 ? [button,
+                <select key="annual" aria-label="Filtrar por ano"
+                  value={period.startsWith("y:") ? period : ""}
+                  onChange={e => { if (e.target.value) setPeriod(e.target.value as PeriodKey); }}
+                  className={`rounded-full border px-3 py-1 text-xs bg-background ${period.startsWith("y:") ? "border-primary text-primary" : "border-border text-muted-foreground"}`}>
+                  <option value="">Ano…</option>
+                  {availableYears.map(year => <option key={year} value={`y:${year}`}>{year}</option>)}
+                </select>,
+              ] : [button])}
               {availableMonths.length > 0 && (
                 <select
                   value={typeof period === "string" && period.startsWith("m:") ? period : ""}
@@ -924,6 +932,7 @@ function Index() {
               <StatCard label="G+A / jogo" value={stats.gaPerGame} small />
             </section>
 
+            {filteredMatches.length === 0 && <p className="mb-6 rounded-xl border-2 border-dashed border-border p-4 text-sm text-muted-foreground">Nenhum jogo neste período. Selecione outro ano ou Todos para ver seus registros.</p>}
             {/* Recent window, aligned with the totals above */}
             {recent && (
               <section className="mb-8">
@@ -948,7 +957,7 @@ function Index() {
             <section className="mb-8 rounded-2xl border-2 border-border bg-card p-5">
               <h2 className="text-lg font-semibold">Sequências</h2>
               <p className="mb-4 text-xs text-muted-foreground">
-                Jogos consecutivos com gol, assistência ou participação (gol + assistência). Mostra a sequência atual e o recorde histórico.
+                Jogos consecutivos com gol, assistência ou participação (gol + assistência). Mostra a sequência atual e o recorde no período selecionado.
               </p>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <SequenceCard label="Com gol" current={sequences.goal.current} best={sequences.goal.best} />
@@ -1058,11 +1067,11 @@ function Index() {
 
             {/* Month compare (after monthly chart so all month-related metrics are together) */}
             <section className="mb-8 rounded-2xl border-2 border-border bg-card p-5">
-              <h2 className="mb-4 text-lg font-semibold">Mês atual vs anterior</h2>
+              <h2 className="mb-4 text-lg font-semibold">{comparisonLabel}</h2>
               <div className="grid grid-cols-3 gap-3">
-                <CompareCell label="Gols" cur={monthCompare.current.goals} prev={monthCompare.previous.goals} />
-                <CompareCell label="Assist." cur={monthCompare.current.assists} prev={monthCompare.previous.assists} />
-                <CompareCell label="Partic." cur={monthCompare.current.ga} prev={monthCompare.previous.ga} />
+                <CompareCell label="Gols" cur={monthCompare.current.goals} prev={monthCompare.previous.goals} previousAvailable={comparisonPreviousAvailable} />
+                <CompareCell label="Assist." cur={monthCompare.current.assists} prev={monthCompare.previous.assists} previousAvailable={comparisonPreviousAvailable} />
+                <CompareCell label="Partic." cur={monthCompare.current.ga} prev={monthCompare.previous.ga} previousAvailable={comparisonPreviousAvailable} />
               </div>
             </section>
 
@@ -1094,7 +1103,7 @@ function Index() {
                   <div className="mb-6 rounded-2xl border-2 border-border bg-card p-5">
                     <h3 className="text-base font-semibold">Sequências</h3>
                     <p className="mb-4 text-xs text-muted-foreground">
-                      Jogos consecutivos vencidos, sem perder ou perdidos. Mostra a sequência atual e o recorde histórico.
+                      Jogos consecutivos vencidos, sem perder ou perdidos. Mostra a sequência atual e o recorde no período selecionado.
                     </p>
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                       <SequenceCard label="Vitórias" current={resultSequences.win.current} best={resultSequences.win.best} highlight />
@@ -1405,11 +1414,11 @@ function Index() {
                   )}
 
                   <div className="rounded-2xl border-2 border-border bg-card p-5">
-                    <h3 className="mb-4 text-base font-semibold">Mês atual vs anterior</h3>
+                    <h3 className="mb-4 text-base font-semibold">{comparisonLabel}</h3>
                     <div className="grid grid-cols-3 gap-3">
-                      <CompareCell label="Vitórias" cur={resultsMonthCompare.current.w} prev={resultsMonthCompare.previous.w} />
-                      <CompareCell label="Empates" cur={resultsMonthCompare.current.d} prev={resultsMonthCompare.previous.d} />
-                      <CompareCell label="Derrotas" cur={resultsMonthCompare.current.l} prev={resultsMonthCompare.previous.l} />
+                      <CompareCell label="Vitórias" cur={resultsMonthCompare.current.w} prev={resultsMonthCompare.previous.w} previousAvailable={comparisonPreviousAvailable} />
+                      <CompareCell label="Empates" cur={resultsMonthCompare.current.d} prev={resultsMonthCompare.previous.d} previousAvailable={comparisonPreviousAvailable} />
+                      <CompareCell label="Derrotas" cur={resultsMonthCompare.current.l} prev={resultsMonthCompare.previous.l} previousAvailable={comparisonPreviousAvailable} />
                     </div>
                   </div>
                 </>
@@ -1533,13 +1542,13 @@ function Index() {
         </section>
 
         <section>
-          <div className="mb-4 flex items-center justify-between">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-lg font-semibold">Histórico</h2>
-            <div className="flex items-center gap-2">
-              {yearSummary && (
+            <div className="flex flex-wrap items-center gap-2">
+              {(
                 <button onClick={() => setSummaryOpen(true)}
                   className="inline-flex items-center gap-1.5 rounded-md border-2 border-primary/40 bg-primary/10 px-2.5 py-1.5 text-xs font-medium text-primary hover:bg-primary/20">
-                  <Sparkles className="h-3.5 w-3.5" /> Resumo do ano
+                  <Sparkles className="h-3.5 w-3.5" /> Resumo de {selectedYear}
                 </button>
               )}
               {closedMonths.length > 0 && (
@@ -1919,20 +1928,20 @@ function RecentCard({
   );
 }
 
-function CompareCell({ label, cur, prev }: { label: string; cur: number; prev: number }) {
+function CompareCell({ label, cur, prev, previousAvailable = true }: { label: string; cur: number; prev: number; previousAvailable?: boolean }) {
   const diff = cur - prev;
   const pct = prev > 0 ? Math.round((diff / prev) * 100) : cur > 0 ? 100 : 0;
-  const up = diff > 0;
-  const down = diff < 0;
+  const up = previousAvailable && diff > 0;
+  const down = previousAvailable && diff < 0;
   return (
     <div className="rounded-xl border-2 border-border bg-background/40 p-4 text-center">
       <p className="text-xs uppercase tracking-wide text-muted-foreground">{label}</p>
       <p className="mt-1 text-2xl font-bold tabular-nums text-foreground">{cur}</p>
       <p className={`mt-1 inline-flex items-center gap-0.5 text-xs ${up ? "text-primary" : down ? "text-destructive" : "text-muted-foreground"}`}>
         {up ? <TrendingUp className="h-3 w-3" /> : down ? <TrendingDown className="h-3 w-3" /> : null}
-        {prev > 0 ? `${pct > 0 ? "+" : ""}${pct}%` : "—"}
+        {previousAvailable && prev > 0 ? `${pct > 0 ? "+" : ""}${pct}%` : "—"}
       </p>
-      <p className="text-[10px] text-muted-foreground">vs {prev}</p>
+      <p className="text-[10px] text-muted-foreground">{previousAvailable ? `vs ${prev}` : "Mês anterior fora do período"}</p>
     </div>
   );
 }
@@ -2012,7 +2021,7 @@ function SamplesDialog({
     : 0;
   return (
     <AlertDialog open={!!kind} onOpenChange={onOpenChange}>
-      <AlertDialogContent className="max-w-lg">
+      <AlertDialogContent className="max-w-lg max-h-[90dvh] overflow-y-auto">
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>
@@ -2563,6 +2572,8 @@ function SummaryDialog({
     const text =
       `⚽ Meu Placar — ${summary.label}\n` +
       `${summary.games} jogos · ${summary.goals} gols · ${summary.assists} assistências (${summary.ga} participações)\n` +
+      `${summary.gPerGame.toFixed(2)} gols/jogo · ${summary.aPerGame.toFixed(2)} assistências/jogo · ${(summary.gPerGame + summary.aPerGame).toFixed(2)} G+A/jogo\n` +
+      `${summary.minutes} minutos · ~${summary.km.toFixed(1)} km · ~${summary.calories.toFixed(0)} kcal (estimativas baseadas nas médias atuais)\n` +
       (summary.bestMonthLabel ? `Melhor mês: ${summary.bestMonthLabel}\n` : "") +
       (summary.resultsTotal ? `Resultados: ${summary.w}V ${summary.d}E ${summary.l}D\n` : "") +
       `Melhor partida: ${summary.best.goals}G + ${summary.best.assists}A em ${formatDate(summary.best.date)}`;
@@ -2575,7 +2586,7 @@ function SummaryDialog({
   }
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent className="max-w-lg">
+      <AlertDialogContent className="max-w-lg max-h-[90dvh] overflow-y-auto">
         <AlertDialogHeader>
           <AlertDialogTitle>
             <span className="inline-flex items-center gap-2">
@@ -2603,6 +2614,16 @@ function SummaryDialog({
               </div>
             </div>
             <div className="grid grid-cols-2 gap-3 text-sm">
+              {[
+                { label: "Participações (G+A)", value: summary.ga.toLocaleString("pt-BR") },
+                { label: "Gols por partida", value: summary.gPerGame.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) },
+                { label: "Assistências por partida", value: summary.aPerGame.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) },
+                { label: "Distância estimada", value: `~${summary.km.toLocaleString("pt-BR", { maximumFractionDigits: 1 })} km` },
+                { label: "Calorias estimadas", value: `~${summary.calories.toLocaleString("pt-BR", { maximumFractionDigits: 0 })} kcal` },
+              ].map(item => <div key={item.label} className="rounded-lg border-2 border-border bg-background/40 p-3">
+                <p className="text-xs text-muted-foreground">{item.label}</p>
+                <p className="mt-0.5 text-lg font-semibold tabular-nums">{item.value}</p>
+              </div>)}
               <div className="rounded-lg border-2 border-border bg-background/40 p-3">
                 <p className="text-[10px] uppercase tracking-wide text-muted-foreground">G+A por jogo</p>
                 <p className="mt-0.5 text-lg font-semibold tabular-nums">
@@ -2634,6 +2655,7 @@ function SummaryDialog({
                 <p className="text-[10px] text-muted-foreground">{formatDate(summary.best.date)}</p>
               </div>
             </div>
+            <p className="text-xs text-muted-foreground">Distância e calorias são estimativas: jogos do período × médias atuais das suas medições, ou os valores padrão quando não há medições.</p>
             {summary.resultsTotal > 0 && (
               <div className="rounded-lg border-2 border-border bg-background/40 p-3">
                 <p className="mb-1 text-[10px] uppercase tracking-wide text-muted-foreground">Resultados</p>
@@ -2646,6 +2668,7 @@ function SummaryDialog({
             )}
           </div>
         )}
+        {!summary && <p className="py-4 text-sm text-muted-foreground">Nenhum jogo registrado no ano selecionado.</p>}
         <AlertDialogFooter>
           <AlertDialogCancel>Fechar</AlertDialogCancel>
           <AlertDialogAction onClick={(e) => { e.preventDefault(); shareSummary(); }}>
